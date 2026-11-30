@@ -41,6 +41,36 @@ impl LogEntry {
     }
 }
 
+fn show_log(ui: &mut egui::Ui, id: &str, entries: &[LogEntry], as_hex: bool, empty: &str) {
+    let height = (ui.available_height() - 10.0).max(0.0);
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::symmetric(4, 4))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ScrollArea::vertical()
+                    .id_salt(id)
+                    .max_height(height)
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if entries.is_empty() {
+                            ui.weak(empty);
+                        } else {
+                            for entry in entries {
+                                let line = if as_hex {
+                                    &entry.hex_line
+                                } else {
+                                    &entry.text_line
+                                };
+                                ui.add(egui::Label::new(RichText::new(line).monospace()).wrap());
+                            }
+                        }
+                    });
+            });
+        });
+}
+
 /// 增量文本解码器。
 ///
 /// 串口数据是按驱动缓冲块到达的，一个多字节 UTF-8 字符可能被拆到两次
@@ -287,6 +317,7 @@ pub struct SerialToolApp {
     /// 自打开端口以来累计的线路错误
     line_errors: LineErrorCounts,
     send_inputs: Vec<SendInput>,
+    scroll_to_new_input: bool,
     interval_options: Vec<u64>,
     selected_interval_ms: u64,
     selected_data_bits: DataBits,
@@ -317,6 +348,7 @@ impl SerialToolApp {
             receive_decoder: TextDecoder::default(),
             line_errors: LineErrorCounts::default(),
             send_inputs: vec![SendInput::new()],
+            scroll_to_new_input: false,
             interval_options: vec![100, 200, 500, 1000, 2000, 5000],
             selected_interval_ms: DEFAULT_INTERVAL_MS,
             continuous_enabled: false,
@@ -907,147 +939,110 @@ impl eframe::App for SerialToolApp {
                         }
                     });
 
-                    let input_count = self.send_inputs.len() as f32;
-                    let controls_height = 120.0 + input_count * 54.0;
-                    let scroll_height = (ui.available_height() - controls_height).max(80.0);
-
-                    egui::Frame::group(ui.style())
-                        .inner_margin(egui::Margin::symmetric(4, 4))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.set_min_height(scroll_height);
-                            ScrollArea::vertical()
-                                .id_salt("send_data")
-                                .max_height(scroll_height)
-                                .stick_to_bottom(true)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    if self.send_log.is_empty() {
-                                        ui.weak("暂无发送数据");
-                                    } else {
-                                        let as_hex = self.receive_as_hex;
-                                        for entry in &self.send_log {
-                                            let line = if as_hex {
-                                                &entry.hex_line
-                                            } else {
-                                                &entry.text_line
-                                            };
-                                            // 替换 ui.monospace(line)
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(line.as_str()).monospace(),
-                                                )
-                                                .wrap(),
-                                            );
-                                        }
-                                    }
-                                });
-                        });
-
-                    ui.separator();
-
-                    // -- Send controls --
-                    let input_count = self.send_inputs.len();
-                    let last_input_index = input_count.saturating_sub(1);
-                    let can_remove = input_count > 1;
-
-                    for (index, input) in self.send_inputs.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.label(format!("数据 {}", index + 1));
-
-                            let hint = if input.is_hex {
-                                "例如: 01 02 0A FF"
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let send_label = if self.continuous_active {
+                                "Stop"
                             } else {
-                                "输入要发送的文本"
+                                "Send"
                             };
-                            let response = ui.add(
-                                TextEdit::multiline(&mut input.text)
-                                    .desired_rows(2)
-                                    .desired_width(220.0)
-                                    .hint_text(hint),
-                            );
-
-                            if response.changed() {
-                                input.validate();
-                            }
-
-                            if ui.checkbox(&mut input.is_hex, "HEX").changed() {
-                                input.validate();
-                            }
-
                             if ui
-                                .checkbox(&mut input.append_cr, "+0D")
-                                .on_hover_text("在本条数据末尾追加 0D")
-                                .changed()
+                                .add_enabled(self.connection.is_some(), egui::Button::new(send_label))
+                                .clicked()
                             {
-                                input.validate();
-                            }
-                            if ui
-                                .checkbox(&mut input.append_lf, "+0A")
-                                .on_hover_text("在本条数据末尾追加 0A")
-                                .changed()
-                            {
-                                input.validate();
+                                send_requested = true;
                             }
 
-                            if let Some(ref err) = input.hex_error {
-                                ui.label(
-                                    RichText::new("\u{26a0}").color(Color32::from_rgb(220, 70, 70)),
-                                )
-                                .on_hover_text(err.as_str());
-                            }
+                            ui.checkbox(&mut self.continuous_enabled, "持续发送");
 
-                            if index == last_input_index && ui.button("Add").clicked() {
-                                add_input_requested = true;
-                            }
-
-                            if can_remove && ui.button("Del").clicked() {
-                                remove_input_index = Some(index);
+                            if self.continuous_enabled {
+                                egui::ComboBox::from_label("时间间隔")
+                                    .selected_text(format!("{} ms", self.selected_interval_ms))
+                                    .show_ui(ui, |ui| {
+                                        for interval in &self.interval_options {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.selected_interval_ms,
+                                                    *interval,
+                                                    format!("{} ms", interval),
+                                                )
+                                                .changed()
+                                            {
+                                                settings_changed = true;
+                                            }
+                                        }
+                                    });
                             }
                         });
-                    }
 
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        let send_label = if self.continuous_active {
-                            "Stop"
-                        } else {
-                            "Send"
-                        };
-                        if ui
-                            .add_enabled(self.connection.is_some(), egui::Button::new(send_label))
-                            .clicked()
-                        {
-                            send_requested = true;
-                        }
+                        ui.separator();
 
-                        ui.checkbox(&mut self.continuous_enabled, "持续发送");
+                        let input_count = self.send_inputs.len();
+                        let input_height = (ui.available_height() * 0.45).max(0.0);
+                        ScrollArea::vertical()
+                            .id_salt("send_inputs")
+                            .max_height(input_height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    for (index, input) in self.send_inputs.iter_mut().enumerate() {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(format!("数据 {}", index + 1));
+                                            if ui.checkbox(&mut input.is_hex, "HEX").changed() {
+                                                input.validate();
+                                            }
+                                            ui.checkbox(&mut input.append_cr, "+0D")
+                                                .on_hover_text("在本条数据末尾追加 0D");
+                                            ui.checkbox(&mut input.append_lf, "+0A")
+                                                .on_hover_text("在本条数据末尾追加 0A");
+                                            if let Some(ref err) = input.hex_error {
+                                                ui.label(
+                                                    RichText::new("\u{26a0}")
+                                                        .color(Color32::from_rgb(220, 70, 70)),
+                                                )
+                                                .on_hover_text(err.as_str());
+                                            }
+                                            if index + 1 == input_count && ui.button("Add").clicked() {
+                                                add_input_requested = true;
+                                            }
+                                            if input_count > 1 && ui.button("Del").clicked() {
+                                                remove_input_index = Some(index);
+                                            }
+                                        });
 
-                        if self.continuous_enabled {
-                            egui::ComboBox::from_label("时间间隔")
-                                .selected_text(format!("{} ms", self.selected_interval_ms))
-                                .show_ui(ui, |ui| {
-                                    for interval in &self.interval_options {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.selected_interval_ms,
-                                                *interval,
-                                                format!("{} ms", interval),
-                                            )
-                                            .changed()
-                                        {
-                                            settings_changed = true;
+                                        let hint = if input.is_hex {
+                                            "例如: 01 02 0A FF"
+                                        } else {
+                                            "输入要发送的文本"
+                                        };
+                                        let response = ui.add(
+                                            TextEdit::multiline(&mut input.text)
+                                                .desired_rows(2)
+                                                .desired_width(ui.available_width())
+                                                .hint_text(hint),
+                                        );
+                                        if response.changed() {
+                                            input.validate();
+                                        }
+                                        if self.scroll_to_new_input && index + 1 == input_count {
+                                            response.scroll_to_me(Some(egui::Align::BOTTOM));
+                                            self.scroll_to_new_input = false;
+                                        }
+                                        if index + 1 < input_count {
+                                            ui.separator();
                                         }
                                     }
                                 });
-                        }
+                            });
+
+                        ui.separator();
+                        show_log(ui, "send_data", &self.send_log, self.receive_as_hex, "暂无发送数据");
                     });
                 });
 
                 // ═══════════ Right column: Receive ═══════════
                 columns[1].vertical(|ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("接收数据");
                         if ui.small_button("清空日志").clicked() {
                             self.receive_log.clear();
@@ -1071,39 +1066,7 @@ impl eframe::App for SerialToolApp {
                         }
                     });
 
-                    let scroll_height = ui.available_height() - 32.0;
-
-                    egui::Frame::group(ui.style())
-                        .inner_margin(egui::Margin::symmetric(4, 4))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.set_min_height(scroll_height);
-                            ScrollArea::vertical()
-                                .id_salt("recv_data")
-                                .max_height(scroll_height)
-                                .stick_to_bottom(true)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    if self.receive_log.is_empty() {
-                                        ui.weak("暂无接收数据");
-                                    } else {
-                                        let as_hex = self.receive_as_hex;
-                                        for entry in &self.receive_log {
-                                            let line = if as_hex {
-                                                &entry.hex_line
-                                            } else {
-                                                &entry.text_line
-                                            };
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(line.as_str()).monospace(),
-                                                )
-                                                .wrap(),
-                                            );
-                                        }
-                                    }
-                                });
-                        });
+                    show_log(ui, "recv_data", &self.receive_log, self.receive_as_hex, "暂无接收数据");
                 });
             });
         });
@@ -1118,6 +1081,7 @@ impl eframe::App for SerialToolApp {
 
         if add_input_requested {
             self.send_inputs.push(SendInput::new());
+            self.scroll_to_new_input = true;
         }
 
         if settings_changed {
